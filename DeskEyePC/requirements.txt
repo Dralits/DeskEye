@@ -6,6 +6,9 @@ opencv-python>=4.10.0
 numpy>=1.26.0
 requests>=2.32.0
 
+# H.264 decoding (FFmpeg bindings; PyInstaller collects it through its own hook)
+av>=12.0.0
+
 # virtual camera
 # Windows: UnityCapture
 # Linux:   v4l2loopback-dkms && sudo modprobe v4l2loopback

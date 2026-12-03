@@ -414,7 +414,7 @@ fun ServerStatusCard(uiState: CameraUiState) {
 
 private const val PREVIEW_BUFFERS = 3
 
-private class PreviewFrame(val bitmap: Bitmap, val rotationDegrees: Int)
+private class PreviewFrame(val bitmap: Bitmap, val rotationDegrees: Int, val mirrored: Boolean)
 
 @Composable
 fun StreamPreview(modifier: Modifier = Modifier) {
@@ -436,7 +436,9 @@ fun StreamPreview(modifier: Modifier = Modifier) {
                     }
                     if (bitmap != null) {
                         bufferPool[slot] = bitmap
-                        latest.value = PreviewFrame(bitmap, frame.rotationDegrees)
+                        // La frontal se ve en espejo, igual que en PreviewView antes de
+                        // pulsar Start (si no, la imagen "da la vuelta" al empezar a emitir).
+                        latest.value = PreviewFrame(bitmap, frame.rotationDegrees, frame.isFrontCamera)
                         slot = (slot + 1) % PREVIEW_BUFFERS
                     }
                 }
@@ -459,6 +461,7 @@ fun StreamPreview(modifier: Modifier = Modifier) {
             matrix.reset()
             matrix.postTranslate(-bitmap.width / 2f, -bitmap.height / 2f)  // centro del bitmap -> origen
             matrix.postRotate(frame.rotationDegrees.toFloat())             // sentido horario
+            if (frame.mirrored) matrix.postScale(-1f, 1f)                  // espejo, ya derecha
             matrix.postScale(scale, scale)
             matrix.postTranslate(size.width / 2f, size.height / 2f)        // centrar en el canvas
 

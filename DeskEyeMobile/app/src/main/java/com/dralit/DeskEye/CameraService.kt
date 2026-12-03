@@ -12,13 +12,19 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.PowerManager
 import android.util.Log
+import android.util.Range
 import android.util.Size
 import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.ExtendableBuilder
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
+import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -26,6 +32,7 @@ import androidx.lifecycle.LifecycleService
 import fi.iki.elonen.NanoHTTPD
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
 import java.io.IOException
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -58,11 +65,16 @@ class CameraService : LifecycleService() {
 
         private const val TARGET_FPS = 30
         private const val JPEG_QUALITY = 70
+        /** Flujo YUV para MJPEG y la previsualización: 16:9 como el H.264 (sensor, apaisado). */
+        private val MJPEG_TARGET_SIZE = Size(960, 540)
 
         private const val MIN_SMOOTH_FPS = 24
     }
 
     private lateinit var cameraExecutor: ExecutorService
+    /** Crea los codificadores H.264 fuera del hilo principal (tarda decenas de ms). */
+    private lateinit var encoderExecutor: ExecutorService
+    private lateinit var h264Streamer: H264Streamer
     private var mjpegServer: MjpegHttpServer? = null
     private val frameRepository = FrameRepository()
     private var wakeLock: PowerManager.WakeLock? = null
@@ -77,6 +89,14 @@ class CameraService : LifecycleService() {
     override fun onCreate() {
         super.onCreate()
         cameraExecutor = Executors.newSingleThreadExecutor()
+        encoderExecutor = Executors.newSingleThreadExecutor()
+        h264Streamer = H264Streamer(
+            // La liberación del codificador llega cuando CameraX suelta la superficie,
+            // a veces después de onDestroy: el hilo principal siempre sigue vivo.
+            callbackExecutor = ContextCompat.getMainExecutor(this),
+            manualRotation = { manualRotationOffset },
+            onFrameSent = { _framesServed.update { it + 1 } }
+        )
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -182,6 +202,7 @@ class CameraService : LifecycleService() {
                 mjpegServer = MjpegHttpServer(
                     port = port,
                     frameRepository = frameRepository,
+                    h264Streamer = h264Streamer,
                     onToggle = {
                         _isBackCamera.value = !_isBackCamera.value
                         bindCamera()
@@ -211,64 +232,129 @@ class CameraService : LifecycleService() {
         val cameraProviderFuture = ProcessCameraProvider.getInstance(this)
         cameraProviderFuture.addListener({
             val cameraProvider = cameraProviderFuture.get()
-            
-            val cameraSelector = if (_isBackCamera.value) {
-                CameraSelector.DEFAULT_BACK_CAMERA
-            } else {
+
+            // Se fija aquí, una vez por configuración: así cada frame sabe de qué cámara
+            // viene aunque el usuario cambie de cámara mientras aún llegan frames viejos.
+            val isFrontCamera = !_isBackCamera.value
+            val cameraSelector = if (isFrontCamera) {
                 CameraSelector.DEFAULT_FRONT_CAMERA
+            } else {
+                CameraSelector.DEFAULT_BACK_CAMERA
             }
 
+            val fpsRange = findSmoothFpsRange(cameraProvider, cameraSelector)
+
+            // MJPEG (/stream) y previsualización en el propio móvil.
+            //
+            // MISMA proporción (16:9) que el flujo H.264. Con proporciones distintas algunos
+            // HAL generan el segundo flujo a partir del encuadre del primero y lo deforman:
+            // en un Pixel, el antiguo setTargetResolution(640x480) acababa en un YUV de
+            // 1080x1080 sacado del encuadre 16:9 → imagen aplastada en el MJPEG y en la
+            // previsualización. ResolutionSelector usa coordenadas del sensor (apaisado),
+            // no las de la rotación del servicio, así que pide lo que dice.
             val analysisBuilder = ImageAnalysis.Builder()
-                .setTargetResolution(Size(640, 480))
+                .setResolutionSelector(
+                    sixteenByNineSelector(
+                        MJPEG_TARGET_SIZE,
+                        ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+                    )
+                )
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-            applySmoothFpsRange(analysisBuilder, cameraProvider, cameraSelector)
+            applyFpsRange(analysisBuilder, fpsRange)
 
             val imageAnalysis = analysisBuilder
                 .build()
                 .also {
                     it.setAnalyzer(cameraExecutor) { imageProxy ->
-                        processFrame(imageProxy)
+                        processFrame(imageProxy, isFrontCamera)
                     }
                 }
 
+            // H.264 (/h264): la cámara escribe directamente en la superficie del
+            // codificador por hardware, sin pasar los píxeles por la CPU.
+            val previewBuilder = Preview.Builder()
+                .setResolutionSelector(
+                    sixteenByNineSelector(
+                        H264Streamer.TARGET_SIZE,
+                        ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER
+                    )
+                )
+            applyFpsRange(previewBuilder, fpsRange)
+            val h264Preview = previewBuilder.build().also {
+                it.setSurfaceProvider(encoderExecutor) { request ->
+                    h264Streamer.onSurfaceRequested(request, isFrontCamera)
+                }
+            }
+
             try {
                 cameraProvider.unbindAll()
-                cameraProvider.bindToLifecycle(this, cameraSelector, imageAnalysis)
+                cameraProvider.bindToLifecycle(this, cameraSelector, h264Preview, imageAnalysis)
+                Log.d(
+                    TAG,
+                    "Streams: H.264 ${h264Preview.resolutionInfo?.resolution}, " +
+                        "MJPEG ${imageAnalysis.resolutionInfo?.resolution}"
+                )
             } catch (exc: Exception) {
-                Log.e(TAG, "Use case binding failed", exc)
+                // Muy raro (Preview + YUV es una combinación garantizada), pero si el
+                // dispositivo no la admite, al menos que siga funcionando el MJPEG.
+                Log.e(TAG, "Binding Preview(H.264) + ImageAnalysis failed; MJPEG only", exc)
+                try {
+                    cameraProvider.unbindAll()
+                    cameraProvider.bindToLifecycle(this, cameraSelector, imageAnalysis)
+                } catch (exc2: Exception) {
+                    Log.e(TAG, "Use case binding failed", exc2)
+                }
             }
         }, ContextCompat.getMainExecutor(this))
     }
 
 
-    @OptIn(ExperimentalCamera2Interop::class)
-    private fun applySmoothFpsRange(
-        builder: ImageAnalysis.Builder,
+    /** Selector 16:9 (tamaño en coordenadas del sensor), común a todos los flujos. */
+    private fun sixteenByNineSelector(size: Size, fallbackRule: Int): ResolutionSelector =
+        ResolutionSelector.Builder()
+            .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
+            .setResolutionStrategy(ResolutionStrategy(size, fallbackRule))
+            .build()
+
+    @androidx.annotation.OptIn(markerClass = [ExperimentalCamera2Interop::class])
+    private fun findSmoothFpsRange(
         cameraProvider: ProcessCameraProvider,
         cameraSelector: CameraSelector
-    ) {
-        try {
+    ): Range<Int>? {
+        return try {
             val cameraInfo = cameraSelector.filter(cameraProvider.availableCameraInfos).firstOrNull()
-                ?: return
+                ?: return null
             val ranges = Camera2CameraInfo.from(cameraInfo).getCameraCharacteristic(
                 CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES
-            ) ?: return
+            ) ?: return null
 
-            val best = ranges
+            ranges
                 .filter { it.upper == TARGET_FPS && it.lower >= MIN_SMOOTH_FPS }
                 .minByOrNull { it.lower }
-                ?: return
-
-            Camera2Interop.Extender(builder).setCaptureRequestOption(
-                CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, best
-            )
-            Log.d(TAG, "Requested AE fps range $best")
         } catch (e: Exception) {
-            Log.w(TAG, "Could not set AE fps range; using camera default", e)
+            Log.w(TAG, "Could not read AE fps ranges; using camera default", e)
+            null
         }
     }
 
-    private fun processFrame(imageProxy: ImageProxy) {
+    /** Aplica el mismo rango de FPS a todos los casos de uso (comparten sesión de cámara). */
+    @androidx.annotation.OptIn(markerClass = [ExperimentalCamera2Interop::class])
+    private fun <T> applyFpsRange(builder: ExtendableBuilder<T>, range: Range<Int>?) {
+        if (range == null) return
+        Camera2Interop.Extender(builder).setCaptureRequestOption(
+            CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, range
+        )
+        Log.d(TAG, "Requested AE fps range $range")
+    }
+
+    private fun processFrame(imageProxy: ImageProxy, isFrontCamera: Boolean) {
+        // Comprimir a JPEG solo si alguien lo va a usar: un cliente MJPEG o la
+        // previsualización de la app. Con solo clientes H.264 esto es gratis.
+        if (!frameRepository.hasSubscribers && _previewFrame.subscriptionCount.value == 0) {
+            imageProxy.close()
+            return
+        }
+
         val timestampNs = imageProxy.imageInfo.timestamp
         val elapsedNs = timestampNs - lastFrameTimestampNs
         if (lastFrameTimestampNs != 0L && elapsedNs >= 0 && elapsedNs < minFrameIntervalNs) {
@@ -281,7 +367,8 @@ class CameraService : LifecycleService() {
             val frame = ImageUtils.imageProxyToJpeg(
                 imageProxy,
                 quality = JPEG_QUALITY,
-                additionalRotation = manualRotationOffset
+                additionalRotation = manualRotationOffset,
+                isFrontCamera = isFrontCamera
             )
             frameRepository.updateFrame(frame)
             if (_previewFrame.subscriptionCount.value > 0) {
@@ -311,9 +398,11 @@ class CameraService : LifecycleService() {
         super.onDestroy()
         mjpegServer?.stop()
         mjpegServer = null
+        h264Streamer.release()
         _isRunning.value = false
         _previewFrame.value = null
         cameraExecutor.shutdown()
+        encoderExecutor.shutdown()
         releaseLocks()
         Log.d(TAG, "Service destroyed")
     }

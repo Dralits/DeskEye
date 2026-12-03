@@ -17,7 +17,11 @@ from PyQt6.QtWidgets import (
     QSizePolicy, QFrame, QStatusBar, QApplication
 )
 
+from core import adb
+from core.endpoint import Endpoint, UsbEndpoint, WifiEndpoint
+from core.h264_reader import H264Reader
 from core.mjpeg_reader import MjpegReader
+from core.stream_reader import StreamReader
 from core.virtual_camera import VirtualCamera
 
 log = logging.getLogger(__name__)
@@ -99,8 +103,8 @@ class FrameBridgeThread(QThread):
     las señales se acumulaban sin límite en la cola de la GUI (memoria + UI
     congelada). Ahora:
 
-      * Hilo lector (MjpegReader): decodifica y solo deja el ÚLTIMO frame en
-        `_latest`. Nunca espera a nadie.
+      * Hilo lector (MjpegReader / H264Reader): decodifica y solo deja el
+        ÚLTIMO frame en `_latest`. Nunca espera a nadie.
       * Este hilo (QThread): toma el último frame, lo manda a la cámara virtual
         y, como mucho ~20 veces/s, genera una miniatura de preview.
         Si va lento, se saltan frames (sin acumular cola ni latencia).
@@ -114,24 +118,24 @@ class FrameBridgeThread(QThread):
     PREVIEW_INTERVAL = 1.0 / 20.0   # como máximo 20 miniaturas por segundo
     STATS_INTERVAL   = 0.5          # cada cuánto se emite el FPS a la UI (s)
 
-    def __init__(self, reader: MjpegReader, vcam: VirtualCamera, parent=None):
+    def __init__(self, reader: StreamReader, vcam: VirtualCamera, parent=None):
         super().__init__(parent)
         self._reader = reader
         self._vcam = vcam
         self._sent = 0
 
         self._lock = threading.Lock()
-        self._latest: Optional[tuple] = None      # (frame_bgr, fps)
+        self._latest: Optional[tuple] = None      # (frame_bgr, fps, front_camera)
         self._preview: Optional[QImage] = None
         self._new_frame = threading.Event()
         self._stop_evt = threading.Event()
 
     # -- hilo lector -------------------------------------------------------
 
-    def on_frame(self, frame_bgr: np.ndarray, fps: float):
-        """Llamado desde el hilo del MjpegReader: solo guarda el último frame."""
+    def on_frame(self, frame_bgr: np.ndarray, fps: float, front_camera: bool = False):
+        """Llamado desde el hilo del lector: solo guarda el último frame."""
         with self._lock:
-            self._latest = (frame_bgr, fps)
+            self._latest = (frame_bgr, fps, front_camera)
         self._new_frame.set()
 
     # -- hilo de la GUI ----------------------------------------------------
@@ -156,8 +160,11 @@ class FrameBridgeThread(QThread):
         scale = min(1.0, self.PREVIEW_MAX_SIDE / max(w, h))
         return max(1, int(w * scale)), max(1, int(h * scale))
 
-    def _store_preview(self, frame_bgr: np.ndarray, pw: int, ph: int):
+    def _store_preview(self, frame_bgr: np.ndarray, pw: int, ph: int, mirror: bool = False):
         small = cv2.resize(frame_bgr, (pw, ph), interpolation=cv2.INTER_LINEAR)
+        if mirror:
+            # Solo la miniatura: la cámara virtual recibe la imagen sin invertir.
+            small = cv2.flip(small, 1)
         rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
         h, w, ch = rgb.shape
         qimg = QImage(rgb.data, w, h, ch * w, QImage.Format.Format_RGB888).copy()
@@ -181,18 +188,25 @@ class FrameBridgeThread(QThread):
                     item = self._latest
                 if item is None:
                     continue
-                frame, fps = item
+                frame, fps, front_camera = item
 
-                # 1. Cámara virtual (incluye el reescalado a la resolución elegida)
-                self._vcam.push_frame(frame)
+                # 1. Cámara virtual (encaja el frame sin deformarlo en la resolución
+                #    elegida y devuelve lo que se ha enviado realmente)
+                sent_frame = self._vcam.push_frame(frame)
                 self._sent += 1
 
                 now = time.monotonic()
 
-                # 2. Miniatura para el preview (limitada en frecuencia y tamaño)
+                # 2. Miniatura para el preview (limitada en frecuencia y tamaño).
+                #    Se hace a partir de lo enviado (mismo encuadre que verán
+                #    Discord/Teams). Con la cámara frontal se muestra en espejo, como
+                #    la vista propia de esas apps y la del móvil.
                 if now - last_preview >= self.PREVIEW_INTERVAL:
                     last_preview = now
-                    self._store_preview(frame, pw, ph)
+                    self._store_preview(
+                        sent_frame if sent_frame is not None else frame, pw, ph,
+                        mirror=front_camera,
+                    )
 
                 # 3. Estadísticas (poco frecuentes)
                 if now - last_stats >= self.STATS_INTERVAL:
@@ -213,16 +227,19 @@ class FrameBridgeThread(QThread):
 
 class MainWindow(QMainWindow):
 
-    # El MjpegReader notifica desde su propio hilo. Los widgets de Qt solo se
-    # pueden tocar desde el hilo de la GUI, así que el reader emite estas señales
-    # (thread-safe, entrega encolada) en vez de llamar directamente a los widgets.
+    # Los lectores y las peticiones de control notifican desde sus propios hilos.
+    # Los widgets de Qt solo se pueden tocar desde el hilo de la GUI, así que se
+    # emiten estas señales (thread-safe, entrega encolada) en vez de llamar
+    # directamente a los widgets.
     stream_status_changed = pyqtSignal(str)
     stream_error = pyqtSignal(str)
+    status_message = pyqtSignal(str)
 
     def __init__(self, driver_ready: bool = True):
         super().__init__()
         self.stream_status_changed.connect(self._on_stream_status)
         self.stream_error.connect(lambda msg: self.statusBar().showMessage(f"⚠  {msg}"))
+        self.status_message.connect(lambda msg: self.statusBar().showMessage(msg))
         self.setWindowTitle("DeskEye")
         self.setMinimumSize(760, 680)
 
@@ -232,7 +249,8 @@ class MainWindow(QMainWindow):
             self.setWindowIcon(logo)
 
         self._driver_ready = driver_ready
-        self._reader: Optional[MjpegReader] = None
+        self._endpoint: Optional[Endpoint] = None
+        self._reader: Optional[StreamReader] = None
         self._vcam: Optional[VirtualCamera] = None
         self._bridge: Optional[FrameBridgeThread] = None
 
@@ -353,8 +371,37 @@ class MainWindow(QMainWindow):
         self.combo_res = QComboBox()
         for w, h, label in VirtualCamera.available_resolutions():
             self.combo_res.addItem(label, (w, h))
-        self.combo_res.setCurrentIndex(1)   # 720p por defecto
+        self._select_resolution(VirtualCamera.default_resolution())
         ctrl_layout.addWidget(self.combo_res, 1, 1)
+
+        lbl_codec = QLabel("Video")
+        lbl_codec.setFixedWidth(72)
+        ctrl_layout.addWidget(lbl_codec, 1, 2)
+        self.combo_codec = QComboBox()
+        self.combo_codec.addItem("H.264 (fast)", "h264")
+        self.combo_codec.addItem("MJPEG (compatible)", "mjpeg")
+        self.combo_codec.setToolTip(
+            "H.264: hardware-encoded on the phone, ~5x less bandwidth, 720p.\n"
+            "MJPEG: works with older versions of the phone app, 960×540."
+        )
+        if not H264Reader.is_available():
+            self.combo_codec.model().item(0).setEnabled(False)
+            self.combo_codec.setCurrentIndex(1)
+            self.combo_codec.setToolTip("H.264 needs PyAV (pip install av)")
+        ctrl_layout.addWidget(self.combo_codec, 1, 3)
+
+        lbl_link = QLabel("Link")
+        lbl_link.setFixedWidth(72)
+        ctrl_layout.addWidget(lbl_link, 2, 0)
+        self.combo_link = QComboBox()
+        self.combo_link.addItem("Wi-Fi", "wifi")
+        self.combo_link.addItem("USB cable (adb)", "usb")
+        self.combo_link.setToolTip(
+            "USB: lowest latency and no Wi-Fi hiccups. Needs USB debugging enabled\n"
+            "on the phone and Android platform-tools (adb) on this PC."
+        )
+        self.combo_link.currentIndexChanged.connect(self._on_link_changed)
+        ctrl_layout.addWidget(self.combo_link, 2, 1)
 
 
         # Botones Conectar / Desconectar en columna aparte
@@ -369,7 +416,7 @@ class MainWindow(QMainWindow):
         self.btn_stop.setMaximumWidth(110)
         btn_layout.addWidget(self.btn_connect)
         btn_layout.addWidget(self.btn_stop)
-        ctrl_layout.addLayout(btn_layout, 0, 4, 2, 1)
+        ctrl_layout.addLayout(btn_layout, 0, 4, 3, 1)
         ctrl_layout.setColumnStretch(1, 0)
         ctrl_layout.setColumnStretch(4, 1)
 
@@ -486,18 +533,39 @@ class MainWindow(QMainWindow):
     # Acciones
     # ------------------------------------------------------------------
 
+    def _is_usb(self) -> bool:
+        return self.combo_link.currentData() == "usb"
+
+    def _on_link_changed(self, *_):
+        usb = self._is_usb()
+        # Por USB no hace falta la IP: se conecta a 127.0.0.1 a través de adb.
+        self.input_ip.setEnabled(not usb and not self.btn_stop.isEnabled())
+        if usb:
+            path = adb.find_adb()
+            if path:
+                self.statusBar().showMessage(f"USB mode  ·  using adb at {path}")
+            else:
+                self.statusBar().showMessage(
+                    "⚠  adb not found — install Android platform-tools (or add adb to PATH) to use USB"
+                )
+
     def _on_connect(self):
         ip   = self.input_ip.text().strip()
         port = self.input_port.text().strip()
+        usb  = self._is_usb()
 
-        if not ip:
+        if not usb and not ip:
             self.statusBar().showMessage("⚠  Enter the phone's IP")
             return
         if not port.isdigit():
             self.statusBar().showMessage("⚠  Invalid port")
             return
 
-        url = f"http://{ip}:{port}/stream"
+        # El túnel USB se crea en el hilo lector (adb puede tardar unos segundos
+        # la primera vez), no aquí: la GUI no se bloquea.
+        endpoint: Endpoint = UsbEndpoint(int(port)) if usb else WifiEndpoint(ip, int(port))
+        codec = self.combo_codec.currentData()
+        reader_cls = H264Reader if codec == "h264" else MjpegReader
         w, h = self.combo_res.currentData()
 
         # 1. Cámara virtual
@@ -514,8 +582,9 @@ class MainWindow(QMainWindow):
         self.lbl_vcam.setText(f"Open  ·  {w}×{h}")
         self.lbl_backend.setText(self._vcam.backend or "—")
 
-        # 2. Lector MJPEG
-        self._reader = MjpegReader(url)
+        # 2. Lector (H.264 o MJPEG)
+        self._endpoint = endpoint
+        self._reader = reader_cls(endpoint)
         self._reader.on_status = self.stream_status_changed.emit
         self._reader.on_error  = self.stream_error.emit
 
@@ -530,7 +599,7 @@ class MainWindow(QMainWindow):
         self._bridge.start()
         self._preview_timer.start()
 
-        self.lbl_url.setText(url)
+        self.lbl_url.setText(self._reader.url)
         self._save_settings()
         self._set_running_mode(True)
 
@@ -541,62 +610,39 @@ class MainWindow(QMainWindow):
 
     def _on_toggle_camera(self):
         """Envía GET /toggle al movil para cambiar cámara frontal y trasera."""
-        ip   = self.input_ip.text().strip()
-        port = self.input_port.text().strip()
-        url  = f"http://{ip}:{port}/toggle"
-
-        def _request():
-            try:
-                with urlopen(url, timeout=3) as resp:
-                    log.debug("toggle camera → %s  status=%s", url, resp.status)
-                self.statusBar().showMessage(f"Camera toggled")
-            except URLError as exc:
-                log.warning("toggle camera request failed: %s", exc)
-                self.statusBar().showMessage(f"Toggle failed: {exc.reason if hasattr(exc, 'reason') else exc}")
-            except Exception as exc:
-                log.warning("toggle camera request failed: %s", exc)
-                self.statusBar().showMessage(f"Toggle error: {exc}")
-
-        threading.Thread(target=_request, daemon=True).start()
-
+        self._send_command("/toggle", "Camera toggled", "Toggle")
 
     def _on_rturn_camera(self):
         """Envía GET /rturn al movil para rotar la imagen de la cámara 90º."""
-        ip   = self.input_ip.text().strip()
-        port = self.input_port.text().strip()
-        url  = f"http://{ip}:{port}/rturn"
-
-        def _request():
-            try:
-                with urlopen(url, timeout=3) as resp:
-                    log.debug("rturn camera → %s  status=%s", url, resp.status)
-                self.statusBar().showMessage("Camera rotated 90° right")
-            except URLError as exc:
-                log.warning("rturn camera request failed: %s", exc)
-                self.statusBar().showMessage(f"Rotate failed: {exc.reason if hasattr(exc, 'reason') else exc}")
-            except Exception as exc:
-                log.warning("rturn camera request failed: %s", exc)
-                self.statusBar().showMessage(f"Rotate error: {exc}")
-
-        threading.Thread(target=_request, daemon=True).start()
+        self._send_command("/rturn", "Camera rotated 90° right", "Rotate")
 
     def _on_lturn_camera(self):
         """Envía GET /lturn al movil para rotar la imagen de la cámara -90º."""
-        ip   = self.input_ip.text().strip()
-        port = self.input_port.text().strip()
-        url  = f"http://{ip}:{port}/lturn"
+        self._send_command("/lturn", "Camera rotated 90° left", "Rotate")
+
+    def _send_command(self, path: str, ok_msg: str, action: str):
+        """
+        Hace GET <path> al móvil en un hilo aparte (por el mismo endpoint que el
+        stream, así funciona igual por Wi-Fi que por USB). El resultado se muestra
+        mediante una señal: tocar widgets desde otro hilo no es seguro en Qt.
+        """
+        endpoint = self._endpoint
+        if endpoint is None:
+            return
 
         def _request():
             try:
+                host, port = endpoint.resolve()
+                url = f"http://{host}:{port}{path}"
                 with urlopen(url, timeout=3) as resp:
-                    log.debug("lturn camera → %s  status=%s", url, resp.status)
-                self.statusBar().showMessage("Camera rotated 90° left")
+                    log.debug("%s → %s  status=%s", action, url, resp.status)
+                self.status_message.emit(ok_msg)
             except URLError as exc:
-                log.warning("lturn camera request failed: %s", exc)
-                self.statusBar().showMessage(f"Rotate failed: {exc.reason if hasattr(exc, 'reason') else exc}")
+                log.warning("%s request failed: %s", action, exc)
+                self.status_message.emit(f"{action} failed: {getattr(exc, 'reason', exc)}")
             except Exception as exc:
-                log.warning("lturn camera request failed: %s", exc)
-                self.statusBar().showMessage(f"Rotate error: {exc}")
+                log.warning("%s request failed: %s", action, exc)
+                self.status_message.emit(f"{action} error: {exc}")
 
         threading.Thread(target=_request, daemon=True).start()
 
@@ -622,6 +668,11 @@ class MainWindow(QMainWindow):
             self._vcam.stop()
             self._vcam = None
 
+        if self._endpoint:
+            # Puede lanzar procesos (adb) que tardan: fuera del hilo de la GUI.
+            threading.Thread(target=self._endpoint.release, daemon=True).start()
+            self._endpoint = None
+
         self.led_stream.set_color(PALETTE["led_off"])
         self.lbl_stream.setText("Disconnected")
         self.led_vcam.set_color(PALETTE["led_off"])
@@ -638,9 +689,11 @@ class MainWindow(QMainWindow):
         self.btn_toggle.setEnabled(running)
         self.btn_rturn.setEnabled(running)
         self.btn_lturn.setEnabled(running)
-        self.input_ip.setEnabled(not running)
+        self.input_ip.setEnabled(not running and not self._is_usb())
         self.input_port.setEnabled(not running)
         self.combo_res.setEnabled(not running)
+        self.combo_codec.setEnabled(not running)
+        self.combo_link.setEnabled(not running)
 
     # ------------------------------------------------------------------
     # Slots Qt
@@ -683,15 +736,46 @@ class MainWindow(QMainWindow):
     # Persistencia de ajustes
     # ------------------------------------------------------------------
 
+    def _select_resolution(self, wh: tuple) -> bool:
+        for i in range(self.combo_res.count()):
+            if tuple(self.combo_res.itemData(i)) == tuple(wh):
+                self.combo_res.setCurrentIndex(i)
+                return True
+        return False
+
     def _save_settings(self):
         self._settings.setValue("ip",   self.input_ip.text().strip())
         self._settings.setValue("port", self.input_port.text().strip())
-        self._settings.setValue("res",  self.combo_res.currentIndex())
+        w, h = self.combo_res.currentData()
+        # Se guarda el tamaño y no el índice: la lista de resoluciones puede cambiar.
+        self._settings.setValue("res_wh", f"{w}x{h}")
+        self._settings.setValue("codec", self.combo_codec.currentData())
+        self._settings.setValue("link", self.combo_link.currentData())
 
     def _restore_settings(self):
         self.input_ip.setText(self._settings.value("ip",   "192.168.1.000"))
         self.input_port.setText(self._settings.value("port", "0000"))
-        self.combo_res.setCurrentIndex(int(self._settings.value("res", 1)))
+        try:
+            w, h = (int(v) for v in str(self._settings.value("res_wh", "")).split("x"))
+            if not self._select_resolution((w, h)):
+                self._select_resolution(VirtualCamera.default_resolution())
+        except ValueError:
+            self._select_resolution(VirtualCamera.default_resolution())
+
+        codec = self._settings.value("codec", "h264")
+        if codec == "h264" and not H264Reader.is_available():
+            codec = "mjpeg"
+        idx = self.combo_codec.findData(codec)
+        if idx >= 0:
+            self.combo_codec.setCurrentIndex(idx)
+
+        idx = self.combo_link.findData(self._settings.value("link", "wifi"))
+        if idx >= 0:
+            # Sin señales: al arrancar no hace falta buscar adb ni pisar la barra de estado.
+            self.combo_link.blockSignals(True)
+            self.combo_link.setCurrentIndex(idx)
+            self.combo_link.blockSignals(False)
+            self.input_ip.setEnabled(not self._is_usb())
 
     # ------------------------------------------------------------------
     # Ciclo de vida

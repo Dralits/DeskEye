@@ -16,6 +16,8 @@ import kotlin.concurrent.withLock
 class MjpegHttpServer(
     port: Int,
     private val frameRepository: FrameRepository,
+    /** Si no es null, sirve también el stream H.264 en `/h264`. */
+    private val h264Streamer: H264Streamer? = null,
     private val onToggle: () -> Unit,
     private val onRotateRight: () -> Unit = {},
     private val onRotateLeft: () -> Unit = {}
@@ -24,7 +26,12 @@ class MjpegHttpServer(
     companion object {
         private const val BOUNDARY = "frameboundary"
 
-        private const val SEND_BUFFER_BYTES = 128 * 1024
+        // Buffer de envío del kernel. El kernel de Android/Linux DUPLICA este valor, así
+        // que 64 KB son ~128 KB reales: de sobra para una LAN (el producto ancho de
+        // banda x retardo es de unos pocos KB). Con 128 KB (~256 KB reales, 5-6 frames
+        // MJPEG) un atasco del Wi-Fi acumulaba ~150-200 ms de frames viejos antes de
+        // que el buzón empezara a descartar.
+        internal const val SEND_BUFFER_BYTES = 64 * 1024
     }
 
     private val serverScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -46,6 +53,9 @@ class MjpegHttpServer(
     override fun serve(session: IHTTPSession): Response {
         return when (session.uri) {
             "/stream" -> serveStream()
+            "/h264" -> h264Streamer?.newResponse() ?: newFixedLengthResponse(
+                Response.Status.NOT_FOUND, "text/plain", "H.264 not available"
+            )
             "/rotation" -> serveRotation()
             "/toggle" -> serveToggle()
             "/rturn" -> serveRotateRight()
@@ -111,7 +121,10 @@ class MjpegHttpServer(
             "--$BOUNDARY\r\n" +
             "Content-Type: image/jpeg\r\n" +
             "Content-Length: ${jpeg.size}\r\n" +
-            "X-Rotation: ${frame.rotationDegrees}\r\n\r\n"
+            "X-Rotation: ${frame.rotationDegrees}\r\n" +
+            // Para que el cliente muestre su previsualización en espejo con la frontal
+            // (los bytes van sin invertir). Los clientes antiguos ignoran la cabecera.
+            "X-Front-Camera: ${if (frame.isFrontCamera) 1 else 0}\r\n\r\n"
         ).toByteArray(Charsets.US_ASCII)
         val footer = "\r\n".toByteArray(Charsets.US_ASCII)
 

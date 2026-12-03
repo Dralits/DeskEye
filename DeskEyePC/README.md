@@ -1,13 +1,27 @@
 # DeskEye (Desktop Client)
 
-This directory contains the source code for the DeskEye desktop client. The application connects to the MJPEG HTTP stream exposed by the mobile device, decodes it, and feeds it into a virtual webcam driver so it can be selected as a camera input in applications like Discord, Zoom, Teams, Google Meet, OBS, etc.
+This directory contains the source code for the DeskEye desktop client. The application connects to the video stream exposed by the mobile device, decodes it, and feeds it into a virtual webcam driver so it can be selected as a camera input in applications like Discord, Zoom, Teams, Google Meet, OBS, etc.
 
 
 ---
 
 ## Architecture & Code Structure
 
-The desktop application is written in **Python**, utilizing **PyQt6** for the graphical user interface, **OpenCV** to decode the HTTP MJPEG stream, and **pyvirtualcam** to interface with the virtual webcam driver.
+The desktop application is written in **Python**, utilizing **PyQt6** for the graphical user interface, **PyAV** (FFmpeg) to decode the H.264 stream, **OpenCV** to decode the MJPEG stream and fit frames, and **pyvirtualcam** to interface with the virtual webcam driver.
+
+| Module | Role |
+|---|---|
+| `core/h264_reader.py` | Reads `/h264` over a raw socket and decodes it with PyAV (low-delay, no frame threading). Default. |
+| `core/mjpeg_reader.py` | Reads `/stream` (MJPEG). Compatibility mode for older phone app versions. |
+| `core/stream_reader.py` | Shared reader base: reconnection with backoff, rotation, FPS. |
+| `core/endpoint.py`, `core/adb.py` | Where the phone is: Wi-Fi (IP:port) or USB cable through `adb forward`. |
+| `core/virtual_camera.py` | Fits each frame into the virtual camera resolution **without distorting it** (black bars), then sends it. |
+
+### Video options
+
+* **Video**: *H.264* (default, 1280×720, ~5x less bandwidth than MJPEG and no CPU-heavy JPEG work on the phone) or *MJPEG* (960×540, works with older versions of the phone app).
+* **Resolution**: 720p matches the H.264 stream, so landscape frames go to the virtual camera without any rescaling. 1080p upscales (more CPU, no extra detail).
+* **Link**: *Wi-Fi*, or *USB cable (adb)* for the lowest latency and no Wi-Fi hiccups. USB needs USB debugging enabled on the phone and [Android platform-tools](https://developer.android.com/tools/releases/platform-tools) on the PC (`adb` in `PATH`, in the Android SDK, or in a `platform-tools` folder next to the app).
 
 ---
 

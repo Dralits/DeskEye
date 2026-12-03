@@ -18,15 +18,15 @@ To install and use the applications, you do not need to compile the code. Please
 
 1. **On your phone**: Install `DeskEye.apk`, open it, grant camera permissions, and click **Start server**.
 2. **On your PC**: Run `DeskEye.exe`. On the first run, if you don't have the virtual webcam driver installed, it will automatically install it, so grant administrator permissions.
-3. **Connect**: Enter the IP and port from the mobile app, and click **Connect** in the PC app.
+3. **Connect**: Enter the IP and port from the mobile app, and click **Connect** in the PC app. To connect through a USB cable instead of Wi-Fi (lower latency), enable USB debugging on the phone, choose **Link → USB cable (adb)** and enter only the port (requires [Android platform-tools](https://developer.android.com/tools/releases/platform-tools)).
 4. **Use**: Open The app which you want to use the webcam and select **"DeskEye"** or **"Unity Video Capture"** as your webcam
 
 ---
 
 ## Architecture and Operation
 
-* **Mobile**: Kotlin, Jetpack Compose, CameraX, NanoHTTPD.
-* **PC**: Python 3, PyQt6, OpenCV, PyVirtualCam.
+* **Mobile**: Kotlin, Jetpack Compose, CameraX, MediaCodec (hardware H.264), NanoHTTPD.
+* **PC**: Python 3, PyQt6, PyAV (H.264 decoding), OpenCV, PyVirtualCam.
 
 
 For technical details about the architecture of each component, you can refer to their respective directories.

@@ -42,12 +42,15 @@ object ImageUtils {
      *
      * @param quality calidad de compresión JPEG (0-100). Valores entre 50-75
      *                ofrecen un buen compromiso entre tamaño y fluidez para streaming.
+     * @param isFrontCamera se guarda en el frame para que la previsualización lo
+     *                muestre en espejo; los bytes JPEG no se invierten.
      */
     @Synchronized
     fun imageProxyToJpeg(
         image: ImageProxy,
         quality: Int = 70,
-        additionalRotation: Int = 0
+        additionalRotation: Int = 0,
+        isFrontCamera: Boolean = false
     ): JpegFrame {
         val nv21 = yuv420888ToNv21(image)
         val yuvImage = YuvImage(nv21, ImageFormat.NV21, image.width, image.height, null)
@@ -56,7 +59,7 @@ object ImageUtils {
         yuvImage.compressToJpeg(Rect(0, 0, image.width, image.height), quality, jpegStream)
 
         val totalRotation = (image.imageInfo.rotationDegrees + additionalRotation).mod(360)
-        return JpegFrame(jpegStream.toByteArray(), totalRotation)
+        return JpegFrame(jpegStream.toByteArray(), totalRotation, isFrontCamera)
     }
 
     /**
