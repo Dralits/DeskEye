@@ -18,6 +18,8 @@ class MjpegHttpServer(
     private val frameRepository: FrameRepository,
     /** Si no es null, sirve también el stream H.264 en `/h264`. */
     private val h264Streamer: H264Streamer? = null,
+    /** Si no es null, sirve el micrófono en `/audio`. */
+    private val audioStreamer: AudioStreamer? = null,
     private val onToggle: () -> Unit,
     private val onRotateRight: () -> Unit = {},
     private val onRotateLeft: () -> Unit = {}
@@ -53,6 +55,9 @@ class MjpegHttpServer(
     override fun serve(session: IHTTPSession): Response {
         return when (session.uri) {
             "/stream" -> serveStream()
+            "/audio" -> audioStreamer?.newResponse() ?: newFixedLengthResponse(
+                Response.Status.NOT_FOUND, "text/plain", "Audio not available"
+            )
             "/h264" -> h264Streamer?.newResponse() ?: newFixedLengthResponse(
                 Response.Status.NOT_FOUND, "text/plain", "H.264 not available"
             )

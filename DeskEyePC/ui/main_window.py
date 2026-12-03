@@ -14,10 +14,12 @@ from PyQt6.QtGui import QImage, QPixmap, QIcon, QColor, QFont
 from PyQt6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
     QLabel, QLineEdit, QPushButton, QComboBox, QGroupBox,
-    QSizePolicy, QFrame, QStatusBar, QApplication
+    QSizePolicy, QFrame, QStatusBar, QApplication, QCheckBox
 )
 
-from core import adb
+from core import adb, vbcable
+from core.audio_reader import AudioReader
+from core.audio_sink import AudioSink
 from core.endpoint import Endpoint, UsbEndpoint, WifiEndpoint
 from core.h264_reader import H264Reader
 from core.mjpeg_reader import MjpegReader
@@ -234,12 +236,14 @@ class MainWindow(QMainWindow):
     stream_status_changed = pyqtSignal(str)
     stream_error = pyqtSignal(str)
     status_message = pyqtSignal(str)
+    mic_status_changed = pyqtSignal(str)
 
     def __init__(self, driver_ready: bool = True):
         super().__init__()
         self.stream_status_changed.connect(self._on_stream_status)
         self.stream_error.connect(lambda msg: self.statusBar().showMessage(f"⚠  {msg}"))
         self.status_message.connect(lambda msg: self.statusBar().showMessage(msg))
+        self.mic_status_changed.connect(self._on_mic_status)
         self.setWindowTitle("DeskEye")
         self.setMinimumSize(760, 680)
 
@@ -253,6 +257,14 @@ class MainWindow(QMainWindow):
         self._reader: Optional[StreamReader] = None
         self._vcam: Optional[VirtualCamera] = None
         self._bridge: Optional[FrameBridgeThread] = None
+        self._audio_reader: Optional[AudioReader] = None
+        self._audio_sink: Optional[AudioSink] = None
+        self._mic_connected = False
+
+        # Estado del micrófono (colchón, cortes) cada medio segundo
+        self._mic_timer = QTimer(self)
+        self._mic_timer.setInterval(500)
+        self._mic_timer.timeout.connect(self._update_mic_stats)
 
         # Pide al hilo puente la miniatura más reciente (modelo "pull", ver FrameBridgeThread)
         self._preview_timer = QTimer(self)
@@ -403,6 +415,18 @@ class MainWindow(QMainWindow):
         self.combo_link.currentIndexChanged.connect(self._on_link_changed)
         ctrl_layout.addWidget(self.combo_link, 2, 1)
 
+        lbl_mic = QLabel("Audio")
+        lbl_mic.setFixedWidth(72)
+        ctrl_layout.addWidget(lbl_mic, 2, 2)
+        self.chk_mic = QCheckBox("Use phone microphone")
+        self.chk_mic.setToolTip(
+            "Sends the phone's microphone to this PC. In Discord, Teams or Zoom choose\n"
+            "the microphone \"DeskEye (VB-Audio Virtual Cable)\". Needs VB-CABLE (free,\n"
+            "by VB-Audio); DeskEye offers to install it the first time."
+        )
+        self.chk_mic.toggled.connect(self._on_mic_toggled)
+        ctrl_layout.addWidget(self.chk_mic, 2, 3)
+
 
         # Botones Conectar / Desconectar en columna aparte
         btn_layout = QVBoxLayout()
@@ -470,6 +494,17 @@ class MainWindow(QMainWindow):
         self.lbl_url = QLabel("—")
         self.lbl_url.setProperty("class", "stat_value")
         status_grid.addWidget(self.lbl_url, 2, 3)
+
+        # Fila 3: Micrófono
+        status_grid.addWidget(self._muted("Microphone"), 3, 0)
+        row3 = QHBoxLayout()
+        self.led_mic = LedIndicator()
+        self.lbl_mic = QLabel("Off")
+        self.lbl_mic.setProperty("class", "stat_value")
+        row3.addWidget(self.led_mic)
+        row3.addWidget(self.lbl_mic)
+        row3.addStretch()
+        status_grid.addLayout(row3, 3, 1, 1, 3)
 
         status_grid.setColumnStretch(1, 1)
         status_grid.setColumnStretch(3, 1)
@@ -599,6 +634,10 @@ class MainWindow(QMainWindow):
         self._bridge.start()
         self._preview_timer.start()
 
+        # 4. Micrófono del móvil (si está activado)
+        if self.chk_mic.isChecked():
+            self._start_audio()
+
         self.lbl_url.setText(self._reader.url)
         self._save_settings()
         self._set_running_mode(True)
@@ -647,8 +686,108 @@ class MainWindow(QMainWindow):
         threading.Thread(target=_request, daemon=True).start()
 
 
+    # ------------------------------------------------------------------
+    # Micrófono del móvil
+    # ------------------------------------------------------------------
+
+    def _on_mic_toggled(self, checked: bool):
+        self._save_settings()
+        if self._reader is None:          # sin conexión: se aplicará al conectar
+            return
+        if checked:
+            self._start_audio()
+        else:
+            self._stop_audio()
+
+    def _start_audio(self):
+        if self._audio_reader is not None or self._endpoint is None:
+            return
+        if not AudioSink.is_available():
+            self._set_mic_state("Audio output not available (pip install sounddevice)", PALETTE["led_red"])
+            return
+
+        device = vbcable.find_output_device()
+        if device is None:
+            from ui.audio_setup import AudioSetupDialog
+            dialog = AudioSetupDialog(self)
+            dialog.exec()
+            device = vbcable.find_output_device() if dialog.installed else None
+            if device is None:
+                self._set_mic_state("VB-CABLE not installed", PALETTE["led_red"])
+                return
+
+        try:
+            sink = AudioSink(device=device, sample_rate=48000, channels=1)
+            sink.start()
+        except Exception as exc:
+            log.exception("Could not open the VB-CABLE output")
+            self._set_mic_state(f"Could not open VB-CABLE: {exc}", PALETTE["led_red"])
+            return
+
+        reader = AudioReader(self._endpoint)
+        reader.on_audio = sink.push
+        reader.on_format = self._check_audio_format
+        reader.on_status = self.mic_status_changed.emit
+        reader.on_error = self.mic_status_changed.emit
+        self._audio_sink = sink
+        self._audio_reader = reader
+        self._mic_connected = False
+        reader.start()
+        self._mic_timer.start()
+
+    def _check_audio_format(self, rate: int, channels: int):
+        """Hilo lector. El móvil manda 48 kHz mono; si algún día cambia, se avisa."""
+        sink = self._audio_sink
+        if sink is not None and (rate, channels) != (sink.sample_rate, sink.channels):
+            self.mic_status_changed.emit(f"Unsupported audio format from the phone: {rate} Hz, {channels} ch")
+
+    def _stop_audio(self):
+        self._mic_timer.stop()
+        reader, self._audio_reader = self._audio_reader, None
+        sink, self._audio_sink = self._audio_sink, None
+        if reader is not None:
+            reader.on_status = None
+            reader.on_error = None
+            reader.on_audio = None
+            reader.stop(wait=False)
+        if sink is not None:
+            sink.stop()
+        self._mic_connected = False
+        self._set_mic_state("Off", PALETTE["led_off"])
+
+    def _set_mic_state(self, text: str, color: str):
+        self.lbl_mic.setText(text)
+        self.led_mic.set_color(color)
+
+    def _on_mic_status(self, status: str):
+        """Estados y errores del lector de audio (llegan por señal desde su hilo)."""
+        if self._audio_reader is None:
+            return
+        low = status.lower()
+        if low == "connected":
+            self._mic_connected = True
+            self._set_mic_state("Connected", PALETTE["led_green"])
+        elif low.startswith("connecting") or low.startswith("reconnecting"):
+            self._mic_connected = False
+            self._set_mic_state(status, PALETTE["led_yellow"])
+        elif low == "disconnected":
+            self._mic_connected = False
+        else:
+            self._mic_connected = False
+            self._set_mic_state(status, PALETTE["led_red"])
+
+    def _update_mic_stats(self):
+        sink = self._audio_sink
+        if sink is None or not self._mic_connected:
+            return
+        text = f"Receiving  ·  buffer {sink.buffered_ms:.0f} ms"
+        if sink.underruns:
+            text += f"  ·  {sink.underruns} dropouts"
+        self._set_mic_state(text, PALETTE["led_green"])
+
     def _stop_all(self):
         self._preview_timer.stop()
+        self._stop_audio()
 
         if self._reader:
             # Evita que el "Disconnected" final del reader llegue tarde y pise la UI ya reseteada.
@@ -751,6 +890,7 @@ class MainWindow(QMainWindow):
         self._settings.setValue("res_wh", f"{w}x{h}")
         self._settings.setValue("codec", self.combo_codec.currentData())
         self._settings.setValue("link", self.combo_link.currentData())
+        self._settings.setValue("mic", self.chk_mic.isChecked())
 
     def _restore_settings(self):
         self.input_ip.setText(self._settings.value("ip",   "192.168.1.000"))
@@ -776,6 +916,11 @@ class MainWindow(QMainWindow):
             self.combo_link.setCurrentIndex(idx)
             self.combo_link.blockSignals(False)
             self.input_ip.setEnabled(not self._is_usb())
+
+        # Sin señales: al arrancar no hay conexión que encender
+        self.chk_mic.blockSignals(True)
+        self.chk_mic.setChecked(str(self._settings.value("mic", "false")).lower() == "true")
+        self.chk_mic.blockSignals(False)
 
     # ------------------------------------------------------------------
     # Ciclo de vida

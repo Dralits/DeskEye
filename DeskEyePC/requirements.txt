@@ -9,6 +9,11 @@ requests>=2.32.0
 # H.264 decoding (FFmpeg bindings; PyInstaller collects it through its own hook)
 av>=12.0.0
 
+# Phone microphone: low-latency audio output to VB-CABLE, and renaming the
+# VB-CABLE devices to "DeskEye" (Windows audio COM API)
+sounddevice>=0.5.0
+comtypes>=1.4.0; sys_platform == "win32"
+
 # virtual camera
 # Windows: UnityCapture
 # Linux:   v4l2loopback-dkms && sudo modprobe v4l2loopback

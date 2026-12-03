@@ -21,7 +21,9 @@ data class CameraUiState(
     val ipAddress: String = "—",
     val port: Int = 4444,
     val framesServed: Long = 0,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    /** Algún PC está recibiendo el micrófono ahora mismo. */
+    val micActive: Boolean = false
 )
 
 class CameraViewModel(application: Application) : AndroidViewModel(application) {
@@ -47,6 +49,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             CameraService.framesServed.collect { frames ->
                 _uiState.value = _uiState.value.copy(framesServed = frames)
                 delay(500)
+            }
+        }
+        viewModelScope.launch {
+            CameraService.micActive.collect { active ->
+                _uiState.value = _uiState.value.copy(micActive = active)
             }
         }
         viewModelScope.launch {

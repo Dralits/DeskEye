@@ -59,6 +59,10 @@ class CameraService : LifecycleService() {
         private val _previewFrame = MutableStateFlow<JpegFrame?>(null)
         val previewFrame: StateFlow<JpegFrame?> = _previewFrame
 
+        /** true mientras algún PC está recibiendo el micrófono (se muestra en la app). */
+        private val _micActive = MutableStateFlow(false)
+        val micActive: StateFlow<Boolean> = _micActive
+
         const val ACTION_TOGGLE_CAMERA = "com.dralit.DeskEye.TOGGLE_CAMERA"
         const val ACTION_ROTATE_RIGHT  = "com.dralit.DeskEye.ROTATE_RIGHT"
         const val ACTION_ROTATE_LEFT   = "com.dralit.DeskEye.ROTATE_LEFT"
@@ -75,6 +79,7 @@ class CameraService : LifecycleService() {
     /** Crea los codificadores H.264 fuera del hilo principal (tarda decenas de ms). */
     private lateinit var encoderExecutor: ExecutorService
     private lateinit var h264Streamer: H264Streamer
+    private lateinit var audioStreamer: AudioStreamer
     private var mjpegServer: MjpegHttpServer? = null
     private val frameRepository = FrameRepository()
     private var wakeLock: PowerManager.WakeLock? = null
@@ -97,6 +102,12 @@ class CameraService : LifecycleService() {
             manualRotation = { manualRotationOffset },
             onFrameSent = { _framesServed.update { it + 1 } }
         )
+        audioStreamer = AudioStreamer(this) { active ->
+            _micActive.value = active
+            // La notificación dice cuándo se está usando el micrófono (además del
+            // indicador del sistema): lo exige Google Play para el micrófono.
+            if (_isRunning.value) updateNotification()
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -137,26 +148,49 @@ class CameraService : LifecycleService() {
         Log.d(TAG, "Rotated left: current offset=$manualRotationOffset°")
     }
 
-    private fun startForegroundService(port: Int) {
-        createNotificationChannel()
-        val notification: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
+    private fun buildNotification(): Notification {
+        val port = _port.value
+        val text = if (_micActive.value) {
+            "Camera and microphone in use by your PC · port $port"
+        } else {
+            "Camera stream active on port $port"
+        }
+        return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("DeskEye is broadcasting")
-            .setContentText("Camera stream active on port $port")
+            .setContentText(text)
             .setSmallIcon(R.mipmap.deskeyelogo)
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .build()
+    }
+
+    private fun updateNotification() {
+        try {
+            getSystemService(NotificationManager::class.java)
+                .notify(NOTIFICATION_ID, buildNotification())
+        } catch (e: SecurityException) {
+            // Sin permiso de notificaciones (Android 13+): el indicador del sistema sigue ahí.
+        }
+    }
+
+    private fun startForegroundService(port: Int) {
+        createNotificationChannel()
+        val notification = buildNotification()
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID, 
-                notification, 
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
-            )
+            // El tipo "microphone" solo se declara si hay permiso: en Android 14+ pedirlo
+            // sin RECORD_AUDIO lanza SecurityException. Sin él, se emite solo vídeo.
+            // (Antes de Android 11 no existe ni hace falta: el micrófono no estaba restringido.)
+            var types = ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && audioStreamer.hasPermission()) {
+                types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            }
+            startForeground(NOTIFICATION_ID, notification, types)
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
-        
+
         acquireLocks()
     }
 
@@ -203,6 +237,7 @@ class CameraService : LifecycleService() {
                     port = port,
                     frameRepository = frameRepository,
                     h264Streamer = h264Streamer,
+                    audioStreamer = audioStreamer,
                     onToggle = {
                         _isBackCamera.value = !_isBackCamera.value
                         bindCamera()
@@ -399,6 +434,8 @@ class CameraService : LifecycleService() {
         mjpegServer?.stop()
         mjpegServer = null
         h264Streamer.release()
+        audioStreamer.release()
+        _micActive.value = false
         _isRunning.value = false
         _previewFrame.value = null
         cameraExecutor.shutdown()

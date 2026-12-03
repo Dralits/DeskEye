@@ -38,6 +38,7 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.automirrored.filled.RotateLeft
 import androidx.compose.material.icons.automirrored.filled.RotateRight
 import androidx.compose.material.icons.filled.FlipCameraAndroid
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Visibility
@@ -152,6 +153,15 @@ fun DeskEyeApp(viewModel: CameraViewModel) {
     }
 
     var portInput by remember { mutableStateOf("4444") }
+
+    // El micrófono se pide al empezar a emitir (en contexto, como pide Google Play) y
+    // es opcional: se emita con o sin él. El servicio solo lo enciende cuando un PC
+    // lo pide, y lo indica en la notificación y en la tarjeta de estado.
+    val startWithMicPermission = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        viewModel.startServer(portInput.toIntOrNull() ?: 4444)
+    }
     var showStreamPreview by rememberSaveable { mutableStateOf(true) }
 
     Column(
@@ -277,8 +287,16 @@ fun DeskEyeApp(viewModel: CameraViewModel) {
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 Button(
                     onClick = {
-                        val port = portInput.toIntOrNull() ?: 4444
-                        viewModel.startServer(port)
+                        val micGranted = ContextCompat.checkSelfPermission(
+                            context, Manifest.permission.RECORD_AUDIO
+                        ) == PackageManager.PERMISSION_GRANTED
+                        if (micGranted) {
+                            viewModel.startServer(portInput.toIntOrNull() ?: 4444)
+                        } else {
+                            // Si el usuario ya lo denegó del todo, el sistema responde al
+                            // instante sin diálogo y se emite solo vídeo.
+                            startWithMicPermission.launch(Manifest.permission.RECORD_AUDIO)
+                        }
                     },
                     enabled = !uiState.isServerRunning,
                     colors = ButtonDefaults.buttonColors(
@@ -384,6 +402,21 @@ fun ServerStatusCard(uiState: CameraUiState) {
                         clipboardManager.setText(AnnotatedString(uiState.port.toString()))
                     }) {
                         Icon(Icons.Default.ContentCopy, contentDescription = "Copy Port")
+                    }
+                }
+                if (uiState.micActive) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            Icons.Default.Mic,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            "Microphone in use by your PC",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
                     }
                 }
                 Spacer(Modifier.height(4.dp))
